@@ -114,6 +114,57 @@ Each SA step ends on one path. On a **hit**, the Actor's call matched a guess wh
 
 **Success rates.** SA does not change what the Actor generates. A reused response was computed from the same history the Actor would have seen, with the same call and the same tool output. Both arms sample independently, so the differences in success (−2.1 to +5.7 points) are expected to come from sampling, not from SA.
 
+### One GPU per arm
+
+The runs above give SA three GPUs against one for the baseline. This run gives each arm one GPU, with the same Actor model, sampling, and thinking setting (on), and up to 200 steps per task. All GPUs were RTX 6000 Ada (48 GB).
+
+| Arm | GPU | Servers |
+| --- | --- | --- |
+| Baseline | GPU 0, alone | Qwen3.8-27B-FP8, bf16 KV cache, 168,000-token limit |
+| SA | GPU 1, shared | Qwen3.8-27B-FP8 for A and B (fp8 KV cache pinned at 5 GiB, 128,000-token limit) and Qwen3.5-4B for C (FP8 weights quantized at load), split by memory only, with no MPS or compute caps |
+
+The task list holds all 585 test tasks, alternating `test_normal` and `test_challenge`, with the remaining `test_challenge` tasks at the end. Each arm walks the list one task at a time and does not wait for the other. Before each task, the driver waits until its endpoints report no running or waiting request and its GPU reads 0% utilization, twice, 2 s apart. This wait never exceeded 3 s. We stopped the run after 416 tasks had finished in both arms: all 168 `test_normal` tasks and the first 248 of the 417 `test_challenge` tasks in list order, which are not a random sample.
+
+The run was clean. No task failed or overflowed its context, and none reached the step cap. No baseline context passed 128,000 tokens, so the different limits had no effect. Neither server preempted a request, and the baseline server never had more than one request at a time (sampled every 30 s), so no outside traffic reached it.
+
+| Split | Tasks | Baseline success | SA success | Solved by one arm only (base / SA) | Baseline avg score | SA avg score |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All | 416 | 87.7% (365/416) | 87.5% (364/416) | 28 / 27 | 0.966 | 0.966 |
+| `test_normal` | 168 | 88.1% (148/168) | 89.3% (150/168) | 7 / 9 | 0.963 | 0.968 |
+| `test_challenge` | 248 | 87.5% (217/248) | 86.3% (214/248) | 21 / 18 | 0.969 | 0.965 |
+
+| Split | Median ratio (95% CI) | Geomean ratio (95% CI) | Total ratio (95% CI) | SA faster |
+| --- | ---: | ---: | ---: | ---: |
+| All | 1.066 (1.030–1.101) | 1.048 (1.005–1.093) | 0.946 (0.792–1.151) | 42.1% (175/416) |
+| `test_normal` | 1.052 (0.972–1.119) | 1.027 (0.960–1.098) | 0.831 (0.680–1.039) | 45.2% (76/168) |
+| `test_challenge` | 1.068 (1.031–1.107) | 1.063 (1.006–1.124) | 1.068 (0.807–1.427) | 39.9% (99/248) |
+
+Confidence intervals come from 2,000 bootstrap resamples of tasks.
+
+**Success does not change.** 27 tasks were solved only by SA and 28 only by the baseline (exact McNemar p = 1.0).
+
+**SA is slower on the typical task.** The median task took 6.6% longer with SA, and the geometric mean 4.8% longer. A Wilcoxon signed-rank test on the log ratios gives p = 0.002 over all tasks, p = 0.002 on `test_challenge`, and p = 0.17 on `test_normal`. SA was faster on only 42.1% of tasks.
+
+**The total ratio rests on a few tasks.** SA used 42.8 h in total against 45.2 h for the baseline. The ten tasks where SA saved the most time account for 8.1 h of savings, more than three times the 2.4 h net. Most of them are tasks where the baseline trajectory happened to be much longer. In `30e8586_1`, for example, the baseline took 129 steps and 8,152 s, and SA took 57 steps and 795 s. SA does not change what the Actor generates (see above), so a different step count comes from sampling. Across tasks, the time ratio follows the step-count ratio (Spearman ρ = 0.63). Without the five tasks where SA saved the most, the total ratio is 1.112. Per step, SA was 4.7% slower than the baseline (median over tasks of the ratio of time per step).
+
+**Hits still happen, but the other steps are slower.** On 35.1% (4253/12133) of SA steps, the Actor reused a pre-launched response. Those steps waited a median 0.98 s, 0.29× the same task's average baseline step. The remaining steps, where the Actor generates from scratch, took 1.44× the same task's average baseline step (median over tasks). Steps are not paired across arms, so both figures compare averages within a task. On one GPU, the Actor's own request shares compute with the pre-launched requests (1.11 per step, 68% of them cancelled) and with the Speculator. The time lost on these steps cancels the time saved on reused steps.
+
+**Long and hard tasks.** We group tasks by length using the mean step count of both arms, in three equal-size groups. A task counts as hard when at least one arm failed it. Both groupings use the two arms symmetrically. Grouping by the baseline alone would favor SA, because tasks where the baseline was unusually slow or failed by chance tend to look better for the other arm.
+
+| Group | Tasks | Baseline success | SA success | Median ratio | Total ratio | SA faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short (under 21.5 steps) | 136 | 95.6% (130/136) | 95.6% (130/136) | 1.100 | 1.058 | 32.4% (44/136) |
+| Medium (21.5 to 32.5 steps) | 139 | 87.8% (122/139) | 88.5% (123/139) | 1.088 | 1.096 | 39.6% (55/139) |
+| Long (32.5 steps or more) | 141 | 80.1% (113/141) | 78.7% (111/141) | 0.968 | 0.882 | 53.9% (76/141) |
+| Hard | 79 | 35.4% (28/79) | 34.2% (27/79) | 0.968 | 0.887 | 55.7% (44/79) |
+| `test_normal`, long | 63 | 77.8% (49/63) | 77.8% (49/63) | 0.906 | 0.736 | 63.5% (40/63) |
+| `test_challenge`, long | 78 | 82.1% (64/78) | 79.5% (62/78) | 1.050 | 1.071 | 46.2% (36/78) |
+| `test_challenge`, long and hard | 26 | 46.2% (12/26) | 38.5% (10/26) | 1.009 | 1.155 | 50.0% (13/26) |
+
+SA gains a little on long tasks and loses about 10% on short and medium ones. The link between task length and time ratio is weak (Spearman ρ = −0.13). The gain on long tasks comes from `test_normal`. On long `test_challenge` tasks SA is not faster, and on long, hard `test_challenge` tasks it solves 10 against 12 for the baseline, a difference too small to rule out sampling.
+
+**In this setup, SA's speedup comes from the extra GPUs.** With three GPUs against one, SA was faster on the typical task (median 0.874, total 0.750). With one GPU per arm, the typical task is slower (median 1.066) and success is the same.
+
 ## Repository layout
 
 Each environment is self-contained. All setup, config, and commands for an environment are run from that environment's directory.
@@ -170,7 +221,7 @@ scripts/run_pairs.sh off 4  # test_scen1_stress4doff
 
 The serial driver runs one task per arm independently. The paired driver waits for both arms before reusing a slot. To run all 585 test tasks, generate a second list with `--full`, point `TASKS` to it, and use a separate `OUT_DIR`. On resume, the drivers skip existing result files, including files with `error_type`.
 
-For the single-GPU experiment, all roles share one GPU: the Actor (A and B) and the Speculator (C) run as two vLLM servers, each capped with NVIDIA MPS. `scripts/run_sequential.sh MODE` runs one task at a time. Before each arm, it waits until every endpoint reports no running or waiting request, so arms never overlap. With `ARMS=sa`, it runs only the SA arm and reuses an earlier baseline run.
+For the one-GPU-per-arm experiment, the SA roles share one GPU: the Actor (A and B) and the Speculator (C) run as two vLLM servers split by memory only (27B: `--gpu-memory-utilization 0.79`, `--kv-cache-dtype fp8`, `--kv-cache-memory-bytes 5368709120`, `--max-num-seqs 64`; 4B: `--gpu-memory-utilization 0.24`, `--quantization fp8`, `--max-num-seqs 64`). The baseline runs on its own GPU. `scripts/run_sequential.sh MODE` runs one task at a time. Before each arm, it waits until every endpoint reports no running or waiting request. With `GPU_IDLE=HOST:GPU_INDEX`, it also waits until that GPU reads 0% utilization. With `ARMS=baseline` or `ARMS=sa`, it runs only that arm, so two drivers with different endpoints can run the arms side by side on separate GPUs.
 
 Summarize and replay-audit a finished run by substituting its tag and thinking mode. The audit reads the SA run's raw trajectories and the corresponding files in `$APPWORLD_ROOT/experiments/outputs/`.
 
